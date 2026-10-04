@@ -4,7 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
-#include <limits.h>
+#include <linux/magic.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -12,338 +12,456 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
-#include <sys/types.h>
+#include <sys/statfs.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <syslog.h>
 #include <unistd.h>
 
-struct region_list {
-  char lines[DMEMCG_MAX_REGIONS][DMEMCG_MAX_LINE];
-  size_t count;
-};
+#define OWNER_ATTR "trusted.dmemcg-openrc"
 
-static volatile sig_atomic_t running = 1;
-
-static void stop_running(int signal_number) {
-  (void)signal_number;
-  running = 0;
-}
-
-static int write_all(int fd, const char *buffer, size_t length) {
-  while (length > 0) {
-    ssize_t written = write(fd, buffer, length);
-    if (written < 0) {
-      if (errno == EINTR)
-        continue;
-      return -1;
-    }
-    buffer += written;
-    length -= (size_t)written;
+static int write_value(int fd, const char *value, size_t length) {
+  ssize_t written;
+  do {
+    written = write(fd, value, length);
+  } while (written < 0 && errno == EINTR);
+  if (written < 0)
+    return -1;
+  if ((size_t)written != length) {
+    errno = EIO;
+    return -1;
   }
   return 0;
 }
 
-static int write_path(const char *path, const char *value) {
-  int fd = open(path, O_WRONLY | O_CLOEXEC);
-  int result;
+static FILE *open_input(int directory, const char *name) {
+  int fd = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0)
-    return -1;
-  result = write_all(fd, value, strlen(value));
-  if (close(fd) < 0 && result == 0)
-    result = -1;
+    return NULL;
+  FILE *stream = fdopen(fd, "r");
+  if (stream == NULL) {
+    int error = errno;
+    close(fd);
+    errno = error;
+  }
+  return stream;
+}
+
+static int update_regions(int root, int group, bool reset) {
+  FILE *input = open_input(reset ? group : root, reset ? "dmem.low" : "dmem.capacity");
+  if (input == NULL)
+    return reset && errno == ENOENT ? 0 : -1;
+  int low = openat(group, "dmem.low", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (low < 0) {
+    int error = errno;
+    fclose(input);
+    errno = error;
+    return reset && error == ENOENT ? 0 : -1;
+  }
+
+  char *line = NULL;
+  size_t size = 0;
+  bool found = false;
+  int error = 0;
+  ssize_t length;
+  while ((length = getline(&line, &size, input)) >= 0) {
+    char *value = strchr(line, ' ');
+    if (value == NULL || strlen(value) < 3 || line[length - 1] != '\n') {
+      error = EPROTO;
+      break;
+    }
+    found = true;
+    if (reset) {
+      memcpy(value + 1, "0\n", 2);
+      length = value - line + 3;
+    }
+    if (write_value(low, line, (size_t)length) < 0) {
+      error = errno;
+      *value = '\0';
+      syslog(LOG_WARNING, "cannot set dmem.low for %s: %s", line, strerror(error));
+      if (!reset)
+        break;
+    }
+  }
+  if (!feof(input) && error == 0)
+    error = errno != 0 ? errno : EIO;
+  if (!reset && !found && error == 0)
+    error = ENODEV;
+  free(line);
+  if (fclose(input) < 0 && error == 0)
+    error = errno;
+  if (close(low) < 0 && error == 0)
+    error = errno;
+  errno = error;
+  return error == 0 ? 0 : -1;
+}
+
+static int configure_regions(int root, int group, bool reset) {
+  int result = update_regions(root, group, reset);
+  /* A driver can unregister a region while we apply the kernel's listing. */
+  if (result < 0 && (errno == EINVAL || errno == ENODEV))
+    result = update_regions(root, group, reset);
   return result;
 }
 
-static int join_path(char *output, size_t size, const char *left,
-                     const char *right) {
-  int length = snprintf(output, size, "%s/%s", left, right);
-  if (length < 0 || (size_t)length >= size) {
-    errno = ENAMETOOLONG;
+static int check_owner(int directory, const char *name, mode_t type) {
+  struct stat status;
+  if (fstatat(directory, name, &status, AT_SYMLINK_NOFOLLOW) < 0)
     return -1;
-  }
-  return 0;
-}
-
-static int load_regions(struct region_list *regions) {
-  FILE *stream = fopen("/sys/fs/cgroup/dmem.capacity", "re");
-  char line[DMEMCG_MAX_LINE];
-  if (stream == NULL)
-    return -1;
-  while (fgets(line, sizeof(line), stream) != NULL) {
-    char region[DMEMCG_MAX_LINE];
-    unsigned long long capacity;
-    char extra;
-    int length;
-    if (sscanf(line, "%4095s %llu %c", region, &capacity, &extra) != 2)
-      continue;
-    if (regions->count >= DMEMCG_MAX_REGIONS) {
-      errno = E2BIG;
-      fclose(stream);
-      return -1;
-    }
-    length = snprintf(regions->lines[regions->count], DMEMCG_MAX_LINE,
-                      "%s %llu\n", region, capacity);
-    if (length < 0 || length >= DMEMCG_MAX_LINE) {
-      errno = EOVERFLOW;
-      fclose(stream);
-      return -1;
-    }
-    regions->count++;
-  }
-  {
-    int read_error = ferror(stream);
-    int close_error = fclose(stream);
-    if (read_error != 0 || close_error != 0)
-      return -1;
-  }
-  if (regions->count == 0) {
-    errno = ENODEV;
-    return -1;
-  }
-  return 0;
-}
-
-static int write_regions(const char *path, const struct region_list *regions,
-                         bool enabled) {
-  int fd = open(path, O_WRONLY | O_CLOEXEC);
-  if (fd < 0)
-    return -1;
-  for (size_t i = 0; i < regions->count; i++) {
-    const char *line = regions->lines[i];
-    char disabled[DMEMCG_MAX_LINE];
-    if (!enabled) {
-      char region[DMEMCG_MAX_LINE];
-      int length;
-      if (sscanf(line, "%4095s", region) != 1) {
-        close(fd);
-        errno = EINVAL;
-        return -1;
-      }
-      length = snprintf(disabled, sizeof(disabled), "%s 0\n", region);
-      if (length < 0 || (size_t)length >= sizeof(disabled)) {
-        close(fd);
-        errno = EOVERFLOW;
-        return -1;
-      }
-      line = disabled;
-    }
-    if (write_all(fd, line, strlen(line)) < 0) {
-      int saved_errno = errno;
-      close(fd);
-      errno = saved_errno;
-      return -1;
-    }
-  }
-  return close(fd);
-}
-
-static int prepare_base(const char *base, const struct region_list *regions) {
-  char path[PATH_MAX];
-  if (mkdir(base, 0755) < 0 && errno != EEXIST)
-    return -1;
-  if (join_path(path, sizeof(path), base, "cgroup.subtree_control") < 0 ||
-      write_path(path, "-dmem\n") < 0)
-    return -1;
-  if (join_path(path, sizeof(path), base, "dmem.low") < 0 ||
-      write_regions(path, regions, true) < 0)
-    return -1;
-  return 0;
-}
-
-static int register_peer(const char *base, const struct ucred *credentials) {
-  char file[PATH_MAX];
-  char pid[32];
-  int length;
-  if (credentials->pid <= 1 || credentials->uid == 0) {
+  if ((status.st_mode & S_IFMT) != type || status.st_uid != 0 ||
+      (status.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
     errno = EPERM;
     return -1;
   }
-  if (join_path(file, sizeof(file), base, "cgroup.procs") < 0)
-    return -1;
-  length = snprintf(pid, sizeof(pid), "%ld\n", (long)credentials->pid);
-  if (length < 0 || (size_t)length >= sizeof(pid) || write_path(file, pid) < 0)
-    return -1;
   return 0;
 }
 
-static void handle_client(int client, const char *base) {
-  static const char expected[] = "REGISTER\n";
-  struct ucred credentials;
-  struct timeval timeout = {.tv_usec = 100000};
-  socklen_t length = sizeof(credentials);
-  char request[sizeof(expected) - 1];
-  ssize_t received;
-  if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &credentials, &length) < 0)
-    return;
-  if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) <
-      0)
-    return;
-  received = recv(client, request, sizeof(request), MSG_WAITALL);
-  if (received != (ssize_t)sizeof(request) ||
-      memcmp(request, expected, sizeof(request)) != 0) {
-    (void)write_all(client, "ERROR\n", 6);
-    return;
-  }
-  if (register_peer(base, &credentials) < 0) {
-    syslog(LOG_WARNING, "cannot register uid %lu pid %ld: %s",
-           (unsigned long)credentials.uid, (long)credentials.pid,
-           strerror(errno));
-    (void)write_all(client, "ERROR\n", 6);
-    return;
-  }
-  (void)write_all(client, "OK\n", 3);
-}
-
 static int acquire_instance_lock(void) {
-  int fd;
   if (mkdir(DMEMCG_RUNTIME_DIR, 0755) < 0 && errno != EEXIST)
     return -1;
-  fd = open(DMEMCG_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (check_owner(AT_FDCWD, DMEMCG_RUNTIME_DIR, S_IFDIR) < 0)
+    return -1;
+  int fd = open(DMEMCG_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd < 0)
     return -1;
-  if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
-    int saved_errno = errno;
+  if (check_owner(AT_FDCWD, DMEMCG_LOCK, S_IFREG) < 0 ||
+      flock(fd, LOCK_EX | LOCK_NB) < 0) {
+    int error = errno;
     close(fd);
-    errno = saved_errno;
+    errno = error;
     return -1;
   }
   return fd;
 }
 
-static int create_listener(gid_t socket_gid) {
-  struct sockaddr_un address = {.sun_family = AF_UNIX};
-  int listener;
-  if (sizeof(DMEMCG_SOCKET) > sizeof(address.sun_path)) {
-    errno = ENAMETOOLONG;
+static int open_cgroup_root(void) {
+  int root = open(DMEMCG_CGROUP_ROOT, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (root < 0)
     return -1;
+  struct stat status;
+  struct statfs filesystem;
+  if (fstat(root, &status) < 0 || fstatfs(root, &filesystem) < 0)
+    goto error;
+  if (filesystem.f_type != CGROUP2_SUPER_MAGIC || status.st_ino != DMEMCG_ROOT_INO) {
+    errno = EINVAL;
+    goto error;
   }
-  listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (listener < 0)
-    return -1;
-  memcpy(address.sun_path, DMEMCG_SOCKET, sizeof(DMEMCG_SOCKET));
-  (void)unlink(DMEMCG_SOCKET);
-  if (bind(listener, (const struct sockaddr *)&address, sizeof(address)) < 0 ||
-      chown(DMEMCG_SOCKET, 0, socket_gid) < 0 ||
-      chmod(DMEMCG_SOCKET, 0660) < 0 ||
-      listen(listener, 16) < 0) {
-    int saved_errno = errno;
-    close(listener);
-    (void)unlink(DMEMCG_SOCKET);
-    errno = saved_errno;
-    return -1;
-  }
-  return listener;
+  return root;
+error:;
+  int saved_errno = errno;
+  close(root);
+  errno = saved_errno;
+  return -1;
 }
 
-static void usage(FILE *stream) {
-  fprintf(stream, "Usage: dmemcg-openrcd [--cgroup PATH]\n");
+static int enable_dmem(int root) {
+  static const char value[] = "+dmem\n";
+  int fd = openat(root, "cgroup.subtree_control", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return -1;
+  int result = write_value(fd, value, sizeof(value) - 1);
+  int error = errno;
+  if (close(fd) < 0 && result == 0)
+    return -1;
+  errno = error;
+  return result;
+}
+
+static int check_leaf(int group) {
+  FILE *controllers = open_input(group, "cgroup.subtree_control");
+  if (controllers == NULL)
+    return -1;
+  char controller[64];
+  int read_result = fscanf(controllers, "%63s", controller);
+  int read_error = ferror(controllers) ? errno : 0;
+  fclose(controllers);
+  if (read_result == 1 || read_error != 0) {
+    errno = read_error != 0 ? read_error : EBUSY;
+    return -1;
+  }
+  FILE *input = open_input(group, "cgroup.stat");
+  if (input == NULL)
+    return -1;
+  unsigned long count;
+  char name[64];
+  while (fscanf(input, "%63s %lu", name, &count) == 2) {
+    if (strcmp(name, "nr_descendants") == 0) {
+      fclose(input);
+      if (count == 0)
+        return 0;
+      errno = ENOTEMPTY;
+      return -1;
+    }
+  }
+  int error = ferror(input) ? errno : EPROTO;
+  fclose(input);
+  errno = error;
+  return -1;
+}
+
+static int prepare_cgroup(int root, const char *name, bool *created) {
+  static const char owner[] = "1";
+  if (mkdirat(root, name, 0755) == 0)
+    *created = true;
+  else if (errno != EEXIST)
+    return -1;
+
+  if (check_owner(root, name, S_IFDIR) < 0)
+    return -1;
+  int group = openat(root, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (group < 0)
+    return -1;
+  if (*created) {
+    if (fsetxattr(group, OWNER_ATTR, owner, sizeof(owner), XATTR_CREATE) < 0)
+      goto error;
+  } else {
+    char marker[sizeof(owner)];
+    ssize_t length = fgetxattr(group, OWNER_ATTR, marker, sizeof(marker));
+    if (length < 0)
+      goto error;
+    if (length != (ssize_t)sizeof(owner) || memcmp(marker, owner, sizeof(owner)) != 0) {
+      errno = EPERM;
+      goto error;
+    }
+  }
+
+  if (check_leaf(group) < 0 ||
+      check_owner(group, "cgroup.procs", S_IFREG) < 0 ||
+      check_owner(group, "dmem.low", S_IFREG) < 0)
+    goto error;
+  return group;
+error:;
+  int saved_errno = errno;
+  close(group);
+  errno = saved_errno;
+  return -1;
+}
+
+static int cleanup_cgroup(int root, const char *name, int group) {
+  struct stat current, opened;
+  if (fstatat(root, name, &current, AT_SYMLINK_NOFOLLOW) < 0)
+    return errno == ENOENT ? 0 : -1;
+  if (fstat(group, &opened) < 0)
+    return -1;
+  if (current.st_dev != opened.st_dev || current.st_ino != opened.st_ino) {
+    errno = ESTALE;
+    return -1;
+  }
+  if (unlinkat(root, name, AT_REMOVEDIR) == 0 || errno == ENOENT)
+    return 0;
+  if (errno != EBUSY && errno != ENOTEMPTY)
+    return -1;
+  syslog(LOG_NOTICE, "cgroup %s remains because it is not empty", name);
+  return configure_regions(root, group, true);
+}
+
+static int create_listener(gid_t gid) {
+  struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = DMEMCG_SOCKET};
+  struct stat status;
+  if (lstat(DMEMCG_SOCKET, &status) == 0) {
+    if (!S_ISSOCK(status.st_mode) || status.st_uid != 0) {
+      errno = EPERM;
+      return -1;
+    }
+    if (unlink(DMEMCG_SOCKET) < 0)
+      return -1;
+  } else if (errno != ENOENT) {
+    return -1;
+  }
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0)
+    return -1;
+  mode_t mask = umask(0077);
+  int result = bind(fd, (const struct sockaddr *)&address, sizeof(address));
+  umask(mask);
+  if (result < 0 || chown(DMEMCG_SOCKET, 0, gid) < 0 ||
+      chmod(DMEMCG_SOCKET, 0660) < 0 || listen(fd, 16) < 0) {
+    int error = errno;
+    if (result == 0 && unlink(DMEMCG_SOCKET) < 0)
+      syslog(LOG_WARNING, "cannot remove incomplete control socket: %m");
+    close(fd);
+    errno = error;
+    return -1;
+  }
+  return fd;
+}
+
+static void send_group(int client, int group) {
+  char reply = 'O';
+  struct iovec vector = {.iov_base = &reply, .iov_len = sizeof(reply)};
+  union {
+    struct cmsghdr alignment;
+    char bytes[CMSG_SPACE(sizeof(group))];
+  } control = {0};
+  struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                          .msg_control = control.bytes,
+                          .msg_controllen = sizeof(control.bytes)};
+  struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+  header->cmsg_level = SOL_SOCKET;
+  header->cmsg_type = SCM_RIGHTS;
+  header->cmsg_len = CMSG_LEN(sizeof(group));
+  memcpy(CMSG_DATA(header), &group, sizeof(group));
+  if (sendmsg(client, &message, MSG_NOSIGNAL) < 0)
+    syslog(LOG_WARNING, "cannot send cgroup handle: %m");
+}
+
+static int serve(int listener, int stop_fd, int group) {
+  struct pollfd descriptors[] = {{.fd = listener, .events = POLLIN},
+                                 {.fd = stop_fd, .events = POLLIN}};
+  for (;;) {
+    if (poll(descriptors, 2, -1) < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if ((descriptors[1].revents & POLLIN) != 0)
+      return 0;
+    if (((descriptors[0].revents | descriptors[1].revents) &
+         (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      errno = EIO;
+      return -1;
+    }
+    if ((descriptors[0].revents & POLLIN) != 0) {
+      int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (client < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED)
+          continue;
+        return -1;
+      }
+      send_group(client, group);
+      close(client);
+    }
+  }
 }
 
 int main(int argc, char **argv) {
   const char *base = DMEMCG_DEFAULT_CGROUP;
-  struct region_list regions = {0};
-  struct sigaction action = {.sa_handler = stop_running};
-  bool base_touched = false;
-  bool socket_touched = false;
-  int exit_status = EXIT_FAILURE;
-  int listener = -1;
-  int lock_fd = -1;
-  gid_t socket_gid = 0;
+  bool notify = false;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--cgroup") == 0 && i + 1 < argc)
       base = argv[++i];
+    else if (strcmp(argv[i], "--notify") == 0)
+      notify = true;
     else {
-      usage(stderr);
+      fprintf(stderr, "Usage: dmemcg-openrcd [--cgroup PATH] [--notify]\n");
       return EXIT_FAILURE;
     }
   }
+  const char prefix[] = DMEMCG_CGROUP_ROOT "/";
+  const char *name = strrchr(base, '/');
+  if (strncmp(base, prefix, sizeof(prefix) - 1) != 0 ||
+      name != base + sizeof(prefix) - 2 || name[1] == '\0' ||
+      strcmp(name + 1, ".") == 0 || strcmp(name + 1, "..") == 0) {
+    fprintf(stderr, "dmemcg-openrcd: cgroup must be a direct child of %s\n",
+            DMEMCG_CGROUP_ROOT);
+    return EXIT_FAILURE;
+  }
+  name++;
   if (geteuid() != 0) {
     fprintf(stderr, "dmemcg-openrcd must run as root\n");
     return EXIT_FAILURE;
   }
-  openlog("dmemcg-openrcd", LOG_PID, LOG_DAEMON);
-  {
-    const struct group *group = getgrnam(DMEMCG_SOCKET_GROUP);
-    if (group == NULL) {
-      syslog(LOG_ERR, "required group %s does not exist",
-             DMEMCG_SOCKET_GROUP);
+
+  /* Keep the readiness descriptor reserved before opening any other files. */
+  if (notify && fcntl(3, F_GETFD) < 0) {
+    perror("dmemcg-openrcd: missing OpenRC readiness descriptor");
+    return EXIT_FAILURE;
+  }
+  openlog("dmemcg-openrcd", LOG_PID | LOG_PERROR, LOG_DAEMON);
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  sigaddset(&signals, SIGTERM);
+  if (sigprocmask(SIG_BLOCK, &signals, NULL) < 0) {
+    syslog(LOG_ERR, "cannot block stop signals: %m");
+    return EXIT_FAILURE;
+  }
+  int stop_fd = signalfd(-1, &signals, SFD_CLOEXEC);
+  if (stop_fd < 0) {
+    syslog(LOG_ERR, "cannot receive stop signals: %m");
+    return EXIT_FAILURE;
+  }
+  const struct group *socket_group = getgrnam(DMEMCG_SOCKET_GROUP);
+  if (socket_group == NULL) {
+    syslog(LOG_ERR, "required group %s does not exist", DMEMCG_SOCKET_GROUP);
+    return EXIT_FAILURE;
+  }
+  int lock = acquire_instance_lock();
+  if (lock < 0) {
+    syslog(LOG_ERR, "cannot acquire instance lock: %m");
+    return EXIT_FAILURE;
+  }
+  int root = open_cgroup_root();
+  if (root < 0) {
+    syslog(LOG_ERR, "cannot open the unified cgroup root: %m");
+    return EXIT_FAILURE;
+  }
+
+  bool created = false;
+  bool ready = false;
+  int group = -1;
+  int handle = -1;
+  int listener = -1;
+  int result = EXIT_FAILURE;
+  if (enable_dmem(root) < 0) {
+    syslog(LOG_ERR, "cannot enable the dmem controller: %m");
+    goto cleanup;
+  }
+  group = prepare_cgroup(root, name, &created);
+  if (group < 0) {
+    syslog(LOG_ERR, "cannot prepare cgroup %s (existing groups must belong to this service): %m", base);
+    goto cleanup;
+  }
+  if (configure_regions(root, group, false) < 0) {
+    syslog(LOG_ERR, "cannot configure dmem.low in %s: %m", base);
+    goto cleanup;
+  }
+  handle = openat(group, ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (handle < 0) {
+    syslog(LOG_ERR, "cannot obtain cgroup handle: %m");
+    goto cleanup;
+  }
+  listener = create_listener(socket_group->gr_gid);
+  if (listener < 0) {
+    syslog(LOG_ERR, "cannot create control socket: %m");
+    goto cleanup;
+  }
+  if (notify) {
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || write_value(3, "\n", 1) < 0) {
+      syslog(LOG_ERR, "cannot notify OpenRC: %m");
       goto cleanup;
     }
-    socket_gid = group->gr_gid;
+    close(3);
   }
-  lock_fd = acquire_instance_lock();
-  if (lock_fd < 0) {
-    syslog(LOG_ERR, "cannot acquire instance lock: %s", strerror(errno));
-    goto cleanup;
-  }
-  if (load_regions(&regions) < 0) {
-    syslog(LOG_ERR, "cannot prepare dmem cgroups: %s", strerror(errno));
-    goto cleanup;
-  }
-  base_touched = true;
-  if (prepare_base(base, &regions) < 0) {
-    syslog(LOG_ERR, "cannot prepare dmem cgroups: %s", strerror(errno));
-    goto cleanup;
-  }
-  socket_touched = true;
-  listener = create_listener(socket_gid);
-  if (listener < 0) {
-    syslog(LOG_ERR, "cannot create control socket: %s", strerror(errno));
-    goto cleanup;
-  }
-  sigemptyset(&action.sa_mask);
-  (void)sigaction(SIGINT, &action, NULL);
-  (void)sigaction(SIGTERM, &action, NULL);
-  (void)signal(SIGPIPE, SIG_IGN);
-  exit_status = EXIT_SUCCESS;
-  while (running != 0) {
-    struct pollfd descriptor = {.fd = listener, .events = POLLIN};
-    int result = poll(&descriptor, 1, 1000);
-    if (result < 0) {
-      if (errno == EINTR)
-        continue;
-      syslog(LOG_ERR, "poll failed: %s", strerror(errno));
-      exit_status = EXIT_FAILURE;
-      break;
-    }
-    if (result > 0 &&
-        (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-      syslog(LOG_ERR, "control socket poll failed: events %#x",
-             (unsigned int)descriptor.revents);
-      exit_status = EXIT_FAILURE;
-      break;
-    }
-    if (result > 0 && (descriptor.revents & POLLIN) != 0) {
-      int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
-      if (client >= 0) {
-        handle_client(client, base);
-        close(client);
-      }
-    }
-  }
+  ready = true;
+  if (serve(listener, stop_fd, handle) == 0)
+    result = EXIT_SUCCESS;
+  else
+    syslog(LOG_ERR, "control socket failed: %m");
+
 cleanup:
-  if (listener >= 0)
+  if (listener >= 0) {
     close(listener);
-  if (socket_touched)
-    (void)unlink(DMEMCG_SOCKET);
-  if (base_touched) {
-    char low[PATH_MAX];
-    if (join_path(low, sizeof(low), base, "dmem.low") == 0)
-      (void)write_regions(low, &regions, false);
-    if (rmdir(base) < 0) {
-      int error = errno;
-      if (error == EBUSY || error == ENOTEMPTY)
-        syslog(LOG_NOTICE, "cgroup %s remains because it is not empty", base);
-      else
-        syslog(LOG_WARNING, "cannot remove cgroup %s: %s", base,
-               strerror(error));
+    if (unlink(DMEMCG_SOCKET) < 0 && errno != ENOENT) {
+      syslog(LOG_WARNING, "cannot remove control socket: %m");
+      result = EXIT_FAILURE;
     }
   }
-  if (lock_fd >= 0)
-    close(lock_fd);
-  closelog();
-  return exit_status;
+  if ((ready || created) &&
+      (group >= 0 ? cleanup_cgroup(root, name, group) :
+                    unlinkat(root, name, AT_REMOVEDIR)) < 0) {
+    syslog(LOG_WARNING, "cannot clean up cgroup %s: %m", base);
+    result = EXIT_FAILURE;
+  }
+  if (handle >= 0)
+    close(handle);
+  if (group >= 0)
+    close(group);
+  close(root);
+  close(lock);
+  close(stop_fd);
+  return result;
 }

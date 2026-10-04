@@ -11,9 +11,10 @@ LICENSE="MIT"
 SLOT="0"
 KEYWORDS=""
 
+BDEPEND="acct-group/video"
 RDEPEND="
-	acct-group/video
-	sys-apps/openrc
+	${BDEPEND}
+	>=sys-apps/openrc-0.62
 "
 
 src_compile() {
@@ -22,7 +23,11 @@ src_compile() {
 
 src_install() {
 	dosbin dmemcg-openrcd
-	dobin dmem-run
+	dobin dmemcg-run
+	exeinto /usr/libexec/dmemcg-openrc
+	doexe dmemcg-start
+	fowners root:video /usr/libexec/dmemcg-openrc/dmemcg-start
+	fperms 4750 /usr/libexec/dmemcg-openrc/dmemcg-start
 	newinitd openrc/dmemcg-openrc dmemcg-openrc
 	newconfd openrc/dmemcg-openrc.conf dmemcg-openrc
 	dodoc README.md

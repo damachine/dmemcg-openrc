@@ -1,24 +1,35 @@
 #!/sbin/openrc-run
 # SPDX-License-Identifier: MIT
-# shellcheck disable=SC2034
+# shellcheck disable=SC2034,SC3043
 
 description="VRAM protection broker for OpenRC using DMEM low"
 command="/usr/sbin/dmemcg-openrcd"
-command_args="--cgroup ${dmemcg_cgroup:-/sys/fs/cgroup/openrc.dmem-run}"
-supervisor="supervise-daemon"
-respawn_delay=2
-respawn_max=5
-respawn_period=60
-output_logger="logger -t '${RC_SVCNAME}'"
-error_logger="logger -t '${RC_SVCNAME}' -p daemon.err"
+command_args="--notify"
+command_background=true
+pidfile="/run/dmemcg-openrc.pid"
+notify="fd:3"
+retry="SIGTERM/5"
 
 depend() {
 	need cgroups
 	use logger
-	after localmount
+	after localmount modules-load udev-trigger
 }
 
 start_pre() {
+	local group="${dmemcg_cgroup:-/sys/fs/cgroup/openrc.dmemcg-run}"
+	case "${group}" in
+		/sys/fs/cgroup/*) ;;
+		*) eerror "The cgroup must be a direct child of /sys/fs/cgroup"; return 1 ;;
+	esac
+	case "${group#/sys/fs/cgroup/}" in
+		""|.|..|*[!a-zA-Z0-9._-]*)
+			eerror "Use a single cgroup name containing only letters, digits, dots, underscores or hyphens"
+			return 1
+			;;
+	esac
+	command_args="--notify --cgroup ${group}"
+
 	if [ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" != "cgroup2fs" ]; then
 		eerror "A unified cgroup v2 hierarchy is required"
 		return 1

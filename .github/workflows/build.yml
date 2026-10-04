@@ -15,4 +15,4 @@ jobs:
         cc: [gcc, clang]
     steps:
       - uses: actions/checkout@v7
-      - run: make CC="${{ matrix.cc }}"
+      - run: make CC="${{ matrix.cc }}" CFLAGS="-O2 -pipe -Werror"
